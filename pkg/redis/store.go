@@ -123,13 +123,16 @@ func (s *RedisStore) AcknowledgeDelivery(ctx context.Context, queueName, streamI
 // TouchDelivery resets PEL idle time while the worker is healthy. It is
 // supplementary to the Postgres lease, which remains the fencing authority.
 func (s *RedisStore) TouchDelivery(ctx context.Context, queueName, consumer, streamID string) error {
-	_, err := s.rdb.XClaim(ctx, &redisclient.XClaimArgs{
+	message, err := s.rdb.XClaim(ctx, &redisclient.XClaimArgs{
 		Stream: streamKey(queueName), Group: groupName(queueName), Consumer: consumer,
 		MinIdle: 0, Messages: []string{streamID},
 	}).Result()
 	if err != nil {
 		metrics.StoreErrors.WithLabelValues(queueName, "TouchDelivery").Inc()
 		return fmt.Errorf("renew stream delivery %s: %w", streamID, err)
+	}
+	if len(message) == 0 {
+		return fmt.Errorf("no messages returned for stream delivery %s", streamID)
 	}
 	return nil
 }

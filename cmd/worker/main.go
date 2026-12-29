@@ -24,14 +24,22 @@ import (
 )
 
 const (
-	outboxBatchSize   = 100
-	recoveryBatchSize = 100
+	outboxBatchSize         = 100
+	recoveryBatchSize       = 100
+	readinessReportInterval = 5 * time.Second
 )
 
 // startLeaseHeartbeat renews the durable fence and resets Stream PEL idle time.
 // Postgres remains the authority: a Redis heartbeat failure never permits a
 // stale completion, and a DB lease loss cancels the handler.
-func startLeaseHeartbeat(parent context.Context, queueName, consumer string, delivery redis.Delivery, claim repository.JobClaim, leaseTTL time.Duration, store *redis.RedisStore, jobs *repository.JobRepository) (context.Context, func() bool) {
+func startLeaseHeartbeat(
+	parent context.Context,
+	delivery redis.Delivery,
+	leaseTTL time.Duration,
+	renewLease func(context.Context) (bool, error),
+	touchDelivery func(context.Context) error,
+	reportReady func(context.Context),
+) (context.Context, func() bool) {
 	processingCtx, cancel := context.WithCancel(parent)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -51,7 +59,8 @@ func startLeaseHeartbeat(parent context.Context, queueName, consumer string, del
 			case <-stop:
 				return
 			case <-ticker.C:
-				renewed, err := jobs.RenewLease(processingCtx, queueName, delivery.TaskID, claim.LeaseToken, leaseTTL)
+				leaseDeadline := time.Now().Add(leaseTTL)
+				renewed, err := renewLease(processingCtx)
 				if err != nil {
 					slog.Warn("lease heartbeat failed", "taskId", delivery.TaskID, "error", err)
 					continue
@@ -61,8 +70,15 @@ func startLeaseHeartbeat(parent context.Context, queueName, consumer string, del
 					cancel()
 					return
 				}
-				if err := store.TouchDelivery(processingCtx, queueName, consumer, delivery.StreamID); err != nil {
-					slog.Warn("stream heartbeat failed; DB lease remains authoritative", "streamId", delivery.StreamID, "error", err)
+				tickCtx, cancelTick := context.WithDeadline(processingCtx, leaseDeadline)
+				touchErr := touchDelivery(tickCtx)
+				if touchErr == nil && tickCtx.Err() == nil && time.Now().Before(leaseDeadline) {
+					reportReady(tickCtx)
+				}
+				cancelTick()
+				if touchErr != nil {
+					slog.Warn("stream heartbeat failed; DB lease remains authoritative", "streamId", delivery.StreamID, "error", touchErr)
+					continue
 				}
 			}
 		}
@@ -76,7 +92,7 @@ func acknowledge(ctx context.Context, store *redis.RedisStore, queueName string,
 	}
 }
 
-func processDelivery(ctx context.Context, catalog *execution.Catalog, queueName, consumer string, leaseTTL time.Duration, store *redis.RedisStore, jobs *repository.JobRepository, dbBreaker *circuitbreaker.CircuitBreaker, delivery redis.Delivery) {
+func processDelivery(ctx context.Context, catalog *execution.Catalog, queueName, consumer string, leaseTTL time.Duration, store *redis.RedisStore, jobs *repository.JobRepository, dbBreaker *circuitbreaker.CircuitBreaker, delivery redis.Delivery, reportReady func(context.Context)) {
 	var claim repository.JobClaim
 	var claimErr error
 	cbErr := dbBreaker.Call(func() error {
@@ -149,7 +165,15 @@ func processDelivery(ctx context.Context, catalog *execution.Catalog, queueName,
 		acknowledge(ctx, store, queueName, delivery)
 		return
 	}
-	processingCtx, stopHeartbeat := startLeaseHeartbeat(ctx, queueName, consumer, delivery, claim, leaseTTL, store, jobs)
+	processingCtx, stopHeartbeat := startLeaseHeartbeat(ctx, delivery, leaseTTL,
+		func(ctx context.Context) (bool, error) {
+			return jobs.RenewLease(ctx, queueName, delivery.TaskID, claim.LeaseToken, leaseTTL)
+		},
+		func(ctx context.Context) error {
+			return store.TouchDelivery(ctx, queueName, consumer, delivery.StreamID)
+		},
+		reportReady,
+	)
 	started := time.Now()
 	handlerCtx, cancelHandler := context.WithTimeout(
 		processingCtx, stored.ExecutionContract.HandlerTimeout,
@@ -225,7 +249,31 @@ func processDelivery(ctx context.Context, catalog *execution.Catalog, queueName,
 	acknowledge(ctx, store, queueName, delivery)
 }
 
-func runWorker(ctx context.Context, catalog *execution.Catalog, routes []execution.CatalogEntry, consumer string, store *redis.RedisStore, jobs *repository.JobRepository, dbBreaker *circuitbreaker.CircuitBreaker, wg *sync.WaitGroup) {
+type readinessLimiter struct {
+	mu          sync.Mutex
+	nextAttempt map[string]time.Time
+}
+
+// allow answers one questions: May this stream attempt a readiness write now? If yes, the next allowed attempt is scheduled.
+func (l *readinessLimiter) allow(stream string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if now.Before(l.nextAttempt[stream]) {
+		return false
+	}
+	l.nextAttempt[stream] = now.Add(readinessReportInterval)
+	return true
+}
+
+func runWorker(ctx context.Context,
+	routes []execution.CatalogEntry,
+	consumer string, wg *sync.WaitGroup,
+	limiter *readinessLimiter,
+	consume func(context.Context, string, string) (redis.Delivery, error),
+	report func(context.Context, execution.CatalogEntry) error,
+	handle func(context.Context, execution.CatalogEntry, redis.Delivery, func(context.Context)),
+) {
 	defer wg.Done()
 	slog.Info("stream worker started", "consumer", consumer)
 	if len(routes) == 0 {
@@ -236,7 +284,7 @@ func runWorker(ctx context.Context, catalog *execution.Catalog, routes []executi
 	for ctx.Err() == nil {
 		route := routes[nextRoute]
 		nextRoute = (nextRoute + 1) % len(routes)
-		delivery, err := store.ConsumeDelivery(ctx, route.CapabilityStream, consumer)
+		delivery, err := consume(ctx, route.CapabilityStream, consumer)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -249,10 +297,20 @@ func runWorker(ctx context.Context, catalog *execution.Catalog, routes []executi
 			}
 			continue
 		}
-		if delivery.StreamID == "" {
-			continue
+		reportReady := func(parent context.Context) {
+			if parent.Err() != nil || !limiter.allow(route.CapabilityStream, time.Now()) {
+				return
+			}
+			reportCtx, cancel := context.WithTimeout(parent, time.Second)
+			defer cancel()
+			if err := report(reportCtx, route); err != nil {
+				slog.Warn("report readiness", "stream", route.CapabilityStream, "error", err)
+			}
 		}
-		processDelivery(ctx, catalog, route.CapabilityStream, consumer, route.LeaseTTL, store, jobs, dbBreaker, delivery)
+		reportReady(ctx)
+		if delivery.StreamID != "" {
+			handle(ctx, route, delivery, reportReady)
+		}
 	}
 }
 
@@ -388,6 +446,9 @@ func main() {
 		return
 	}
 	defer func() { _ = store.Close() }() // Best-effort cleanup on process exit.
+	limiter := &readinessLimiter{
+		nextAttempt: make(map[string]time.Time),
+	}
 	if err := repository.RunMigrations(cfg.Postgres.ConnString, cfg.Postgres.MigrationPath); err != nil {
 		slog.Error("run migrations", "error", err)
 		return
@@ -405,13 +466,25 @@ func main() {
 			return
 		}
 	}
+	readiness := redis.NewReferenceReadiness(cfg.Redis)
+	defer func() { _ = readiness.Close() }()
+
 	jobs := repository.NewJobRepository(pool)
 	breaker := circuitbreaker.New(5, 30*time.Second)
 	var wg sync.WaitGroup
 	workerCount := cfg.Worker.Count
 	wg.Add(workerCount + 4)
 	for i := 0; i < workerCount; i++ {
-		go runWorker(ctx, catalog, routes, fmt.Sprintf("worker-%s-%d", uuid.NewString(), i), store, jobs, breaker, &wg)
+		consumer := fmt.Sprintf("worker-%s-%d", uuid.NewString(), i)
+		handle := func(ctx context.Context, route execution.CatalogEntry, delivery redis.Delivery, reportReady func(context.Context)) {
+			reportReady(ctx)
+			processDelivery(ctx, catalog, route.CapabilityStream, consumer, route.LeaseTTL, store, jobs, breaker, delivery, reportReady)
+		}
+		go runWorker(ctx, routes, consumer, &wg, limiter,
+			store.ConsumeDelivery,
+			readiness.Report,
+			handle,
+		)
 	}
 	go runOutboxRelay(ctx, time.Second, cfg.Queue.HoldTTL, store, jobs, &wg)
 	go runJanitor(ctx, routes, cfg.Queue.JanitorInterval, store, jobs, &wg)
